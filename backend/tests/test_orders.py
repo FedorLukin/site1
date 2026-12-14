@@ -1,0 +1,229 @@
+import asyncio
+import hashlib
+import json
+import re
+from uuid import uuid4
+
+import httpx
+import pyotp
+import pytest
+import pytest_asyncio
+from app import worker
+from app.auth import hasher
+from app.db import engine, sessions, settings
+from app.disk import Disk, sync_order
+from app.main import app, attempts
+from app.models import Account, Base, Job, Order
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+
+@pytest_asyncio.fixture
+async def sandbox(tmp_path, monkeypatch):
+    schema = "test_" + uuid4().hex
+    async with engine.begin() as conn:
+        await conn.execute(text(f"CREATE SCHEMA {schema}"))
+    local = create_async_engine(
+        settings.database_url, connect_args={"server_settings": {"search_path": schema}}
+    )
+    async with local.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sessions.configure(bind=local)
+    attempts.clear()
+    monkeypatch.setattr(settings, "file_root", tmp_path)
+    monkeypatch.setattr(settings, "storage_provider", "local")
+    monkeypatch.setattr(settings, "public_url", "http://localhost:8080")
+    mail = []
+    monkeypatch.setattr(worker, "send", lambda *args: mail.append(args))
+    try:
+        yield mail
+    finally:
+        sessions.configure(bind=engine)
+        await local.dispose()
+        async with engine.begin() as conn:
+            await conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+        await engine.dispose()
+
+
+def browser():
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://localhost:8080/api/v1/",
+        headers={"X-SlyWork": "1"},
+    )
+
+
+async def register(client, email, mail):
+    assert (await client.post("auth/code", json={"email": email})).status_code == 202
+    assert await worker.run_one(["code"])
+    code = re.search(r"\d{6}", mail[-1][-1])[0]
+    payload = {"email": email, "password": "secure-testing", "code": code}
+    assert (await client.post("auth/register", json=payload)).status_code == 200
+    assert (await client.post("auth/register", json=payload)).status_code == 400
+
+
+async def admin(client):
+    secret = pyotp.random_base32()
+    async with sessions.begin() as db:
+        db.add(
+            Account(
+                email="admin@example.org",
+                password_hash=hasher.hash("admin-testing"),
+                totp_secret=secret,
+            )
+        )
+    payload = {"email": "admin@example.org", "password": "admin-testing"}
+    assert (await client.post("auth/login", json=payload)).status_code == 401
+    payload["code"] = pyotp.TOTP(secret).now()
+    assert (await client.post("auth/login", json=payload)).status_code == 200
+    assert (await client.post("auth/login", json=payload)).status_code == 401
+
+
+def submit(client, key, qty=100):
+    data = {
+        "email": "Test@example.org",
+        "phone": "+7 999 123 45 67",
+        "full_name": "Иван Петров",
+        "description": "Чертёж",
+        "items": [{"name": "Вал", "quantity": qty}, {"quantity": 1}],
+    }
+    return client.post(
+        "orders",
+        data={"data": json.dumps(data)},
+        headers={"Idempotency-Key": key},
+        files=[("files", ("вал.step", b"model")), ("files", ("вал.step", b"revision"))],
+    )
+
+
+@pytest.mark.asyncio
+async def test_guest_through_delivery(sandbox):
+    async with browser() as owner, browser() as stranger, browser() as staff:
+        key = str(uuid4())
+        assert (await submit(owner, key, 0)).status_code == 422
+        first, retry = await asyncio.gather(submit(owner, key), submit(owner, key))
+        assert first.status_code == retry.status_code == 201
+        assert first.json() == retry.json()
+        assert (await submit(owner, key, 1)).status_code == 409
+        path = f"orders/{first.json()['id']}"
+        assert (await owner.get(path)).status_code == 401
+        assert await worker.run_one(["order"])
+        assert "100 шт." in sandbox[-1][-1] and "Зарегистрируйтесь" in sandbox[-1][-1]
+        await admin(staff)
+        assert len((await staff.get("orders")).json()) == 1
+        assert (
+            await staff.post(path + "/status", json={"version": 1, "status": "review"})
+        ).status_code == 200
+        proposal = {"version": 2, "price_kopecks": 1200050, "lead_time": "5 дней"}
+        assert (await staff.post(path + "/offers", json=proposal)).status_code == 200
+        assert await worker.run_one(["order"])
+        assert await worker.run_one(["order"])
+        assert "12000,50" in sandbox[-1][-1] and "5 дней" in sandbox[-1][-1]
+        await register(owner, "test@example.org", sandbox)
+        await register(stranger, "other@example.org", sandbox)
+        info = (await owner.get(path)).json()
+        assert info["items"][1]["name"] == "Деталь 2"
+        assert "customer_folder" not in info
+        assert (await stranger.get(path)).status_code == 404
+        assert (await stranger.get(path + "/messages")).status_code == 404
+        assert (await owner.post(path + "/offers", json=proposal)).status_code == 403
+        contents = []
+        for f in info["files"]:
+            url = "files/" + f["id"]
+            assert (await stranger.get(url)).status_code == 404
+            contents.append((await owner.get(url)).content)
+        assert sorted(contents) == [b"model", b"revision"]
+        proposal["version"] = 3
+        assert (await staff.post(path + "/offers", json=proposal)).status_code == 200
+
+        async def decide(offer_id, accepted):
+            return await owner.post(
+                f"{path}/offers/{offer_id}/decision", json={"accepted": accepted}
+            )
+
+        assert (await decide(info["offers"][0]["id"], True)).status_code == 409
+        last = (await owner.get(path)).json()["offers"][-1]
+        assert (await decide(last["id"], False)).status_code == 200
+        proposal["version"] = 5
+        assert (await staff.post(path + "/offers", json=proposal)).status_code == 200
+        last = (await owner.get(path)).json()["offers"][-1]
+        decisions = await asyncio.gather(decide(last["id"], True), decide(last["id"], False))
+        assert sorted(r.status_code for r in decisions) == [200, 409]
+        if (await owner.get(path)).json()["status"] == "declined":
+            proposal["version"] = 7
+            await staff.post(path + "/offers", json=proposal)
+            last = (await owner.get(path)).json()["offers"][-1]
+            assert (await decide(last["id"], True)).status_code == 200
+        for status in ["in_progress", "ready", "delivered"]:
+            version = (await owner.get(path)).json()["version"]
+            response = await staff.post(
+                path + "/status", json={"version": version, "status": status}
+            )
+            assert response.json()["status"] == status
+        sent = await staff.post(
+            path + "/messages",
+            data={"text": "Схема"},
+            files={"files": ("схема.pdf", b"example")},
+            headers={"Idempotency-Key": str(uuid4())},
+        )
+        assert sent.status_code == 201
+        assert (await owner.get("orders")).json()[0]["unread"] == 1
+        await owner.post(path + "/read/" + str(sent.json()["id"]))
+        assert (await owner.get("orders")).json()[0]["unread"] == 0
+        await owner.post("auth/logout")
+        assert (await owner.get(path)).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_disk_resume_and_email_outage(sandbox, monkeypatch):
+    from pydantic import SecretStr
+
+    monkeypatch.setattr(settings, "yandex_disk_token", SecretStr("test-only"))
+    monkeypatch.setattr(settings, "storage_provider", "yandex")
+    async with browser() as client:
+        order_id = (await submit(client, str(uuid4()))).json()["id"]
+
+    def offline(*args):
+        raise ConnectionError
+
+    monkeypatch.setattr(worker, "send", offline)
+    await worker.run_one(["order"])
+    async with sessions() as db:
+        job = await db.scalar(select(Job).where(Job.kind == "order"))
+        assert job.attempts == 1 and job.due
+        assert await db.get(Order, order_id)
+    remote = {}
+    uploads = []
+
+    def yandex(req):
+        if req.url.host == "upload.example.org":
+            assert "authorization" not in req.headers
+            content = req.content
+            remote[uploads[-1]] = {
+                "size": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+            }
+            return httpx.Response(201)
+        assert req.headers["authorization"] == "OAuth test-only"
+        path = req.url.params["path"]
+        if req.url.path.endswith("/upload"):
+            uploads.append(path)
+            return httpx.Response(200, json={"href": "https://upload.example.org/file"})
+        if req.method == "PUT":
+            if path in remote:
+                return httpx.Response(409)
+            remote[path] = {
+                "type": "dir",
+                "path": path.replace("app:/", "disk:/Приложения/SlyWork/"),
+            }
+            return httpx.Response(201)
+        return httpx.Response(200, json=remote[path]) if path in remote else httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(yandex)) as http:
+        async with sessions() as db:
+            await sync_order(db, order_id, Disk(http))
+            await db.rollback()
+        async with sessions.begin() as db:
+            await sync_order(db, order_id, Disk(http))
+            assert (await db.get(Order, order_id)).disk_status == "synced"
+    assert len(uploads) == len(set(uploads)) == 2
+    assert "Иван Петров id-" in uploads[0]

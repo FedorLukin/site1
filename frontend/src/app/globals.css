@@ -33,7 +33,7 @@ header { position: relative; z-index: 2; background: white; }
   align-items: center;
 }
 .bar { height: clamp(76px, 6vw, 94px); gap: 2.4vw; font-size: clamp(14px, 1.03vw, 16px); font-weight: 650; }
-.brand { gap: 12px; font-size: clamp(22px, 1.84vw, 31px); font-weight: 850; letter-spacing: -.06em; text-transform: uppercase; }
+.brand { gap: 12px; font-size: clamp(22px, 1.84vw, 31px); font-weight: 800; letter-spacing: -.055em; }
 .mark { display: flex; gap: 3px; transform: skew(-25deg); margin: 0 5px; }
 .mark i { width: .32em; height: 1.08em; background: var(--blue); }
 .mark i:nth-child(2) { background: #347bff; }
@@ -181,3 +181,11 @@ textarea { resize: vertical; }
   html { scroll-behavior: auto; }
   * { transition: none !important; }
 }
+
+.fields { margin: 0; }
+.contacts { margin-top: 24px; padding: 18px; border-radius: 12px; background: #f1f5fb; }
+.contacts legend { float: left; width: 100%; margin-bottom: 12px; font-size: 19px; letter-spacing: -.03em; }
+.contacts label { clear: both; margin-top: 12px; }
+.hint { display:block; font-size:13px; font-weight:500; color:var(--muted); margin-top:6px; }
+[role=alert], .panel [role=alert] { color:#b32028; overflow-wrap:anywhere; }
+.panel form .primary { width:100%; margin-top:18px; }

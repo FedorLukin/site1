@@ -8,7 +8,7 @@ import { ArrowLeft, ArrowRight, ArrowUpRight, Menu, Phone, UserRound, X } from "
 import { company, services, works, type Work } from "./content";
 import { OrderDraft } from "./order-draft";
 
-type Panel = "account" | "order" | Work;
+type Panel = "order" | Work;
 const OpenPanel = createContext<(panel: Panel) => void>(() => {});
 const links = [
   ["/", "Главная"],
@@ -41,7 +41,6 @@ export function OrderButton() {
 }
 
 function Header() {
-  const open = useContext(OpenPanel);
   const [menu, setMenu] = useState(false);
   const path = usePathname();
   return (
@@ -68,17 +67,10 @@ function Header() {
           <Phone size={18} />
           {company.phone}
         </a>
-        <button
-          className="account"
-          aria-label="Личный кабинет"
-          onClick={() => {
-            setMenu(false);
-            open("account");
-          }}
-        >
+        <Link href="/account" className="account" aria-label="Личный кабинет">
           <UserRound size={18} />
           <span>Личный кабинет</span>
-        </button>
+        </Link>
         <button
           className="menu"
           aria-label="Меню"
@@ -112,7 +104,7 @@ function Footer() {
           </nav>
           <div>
             <button onClick={() => open("order")}>Оформить заказ</button>
-            <button onClick={() => open("account")}>Личный кабинет</button>
+            <Link href="/account">Личный кабинет</Link>
           </div>
           <address>
             <a href={phoneLink}>{company.phone}</a>
@@ -152,17 +144,6 @@ function WorkDetails({ work }: { work: Work }) {
 
 function PanelContent({ panel }: { panel: Panel }) {
   if (panel === "order") return <OrderDraft />;
-  if (panel === "account")
-    return (
-      <>
-        <h2 id="panel-title">Личный кабинет</h2>
-        <p>
-          Регистрация, история заказов и чат появятся после подключения сервера. Сейчас можно подготовить
-          черновик заказа без регистрации.
-        </p>
-        <OrderButton />
-      </>
-    );
   return <WorkDetails work={panel} />;
 }
 

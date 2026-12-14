@@ -1,6 +1,89 @@
+x-app: &app
+  build: ./backend
+  environment: &env
+    DATABASE_URL: postgresql+asyncpg://slywork:local_dev@db/slywork
+    PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
+    STORAGE_PROVIDER: ${STORAGE_PROVIDER:-local}
+    ADMIN_EMAIL: ${ADMIN_EMAIL:-orders@slywork.test}
+  volumes:
+    - files:/data/files
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+  restart: unless-stopped
+
 services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: slywork
+      POSTGRES_USER: slywork
+      POSTGRES_PASSWORD: local_dev
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U slywork -d slywork"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  backend:
+    <<: *app
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "app.worker"]
+    environment:
+      <<: *env
+      YANDEX_DISK_TOKEN: ${YANDEX_DISK_TOKEN:-}
+
+  tests:
+    build:
+      context: ./backend
+      target: tests
+    profiles: ["test"]
+    environment: *env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "127.0.0.1:8025:8025"
+    restart: unless-stopped
+
   frontend:
     build: ./frontend
-    ports:
-      - "127.0.0.1:8080:3000"
     restart: unless-stopped
+
+  gateway:
+    image: caddy:2-alpine
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      frontend:
+        condition: service_started
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  files:
