@@ -6,7 +6,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from . import auth, chat, orders
-from .auth import DB
+from .auth import DB, STAFF_PREFIX
 from .db import settings
 
 app = FastAPI(
@@ -22,8 +22,14 @@ def write_header(
         raise HTTPException(403, "Добавьте заголовок X-SlyWork: 1")
 
 
-for router in [auth.router, orders.router, chat.router]:
+shared = (auth.sessions_router, orders.router, chat.router)
+for router in (auth.router, orders.customer_router, *shared):
     app.include_router(router, prefix="/api/v1", dependencies=[Depends(write_header)])
+
+for router in (auth.staff_router, orders.staff_router, *shared):
+    app.include_router(
+        router, prefix=STAFF_PREFIX, dependencies=[Depends(write_header)], include_in_schema=False
+    )
 
 attempts = defaultdict(deque)
 
@@ -34,13 +40,15 @@ async def guard(request: Request, call_next):
         origin = request.headers.get("origin")
         if origin and origin != settings.public_url:
             return JSONResponse({"detail": "Недопустимый источник запроса"}, status_code=403)
-        if request.url.path in (
+        path = request.scope["path"].rstrip("/")
+        if path in (
+            STAFF_PREFIX + "/auth/login",
             "/api/v1/auth/code",
             "/api/v1/auth/register",
             "/api/v1/auth/login",
             "/api/v1/orders",
         ):
-            key = (request.client.host, request.url.path)
+            key = (request.client.host, path)
             now = monotonic()
             window = attempts[key]
             while window and window[0] < now - 60:

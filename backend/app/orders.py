@@ -33,6 +33,8 @@ from .models import (
 )
 
 router = APIRouter(tags=["Заказы"])
+customer_router = APIRouter(tags=["Заказы"])
+staff_router = APIRouter()
 Key = Annotated[UUID, Header(alias="Idempotency-Key")]
 Uploads = Annotated[list[UploadFile] | None, File()]
 Status = Literal[
@@ -112,7 +114,7 @@ def attach(db, order, attachments, message_id=None):
         enqueue(db, "disk", order_id=order.id)
 
 
-@router.post("/orders", status_code=201)
+@customer_router.post("/orders", status_code=201)
 async def create_order(
     db: DB, user: OptionalUser, key: Key, data: Annotated[str, Form()], files: Uploads = None
 ):
@@ -178,22 +180,14 @@ def summary(order):
     }
 
 
-@router.get("/orders")
-async def list_orders(
-    db: DB,
-    user: User,
-    status: Status | None = None,
-    sort: Literal["asc", "desc"] = "desc",
-    offset: int = 0,
-    customer_id: int | None = None,
-):
+def unread_count(user: Account):
     last_read = (
         select(ReadMark.message_id)
         .where(ReadMark.account_id == user.id, ReadMark.order_id == Order.id)
         .correlate(Order)
         .scalar_subquery()
     )
-    unread = (
+    return (
         select(func.count(Message.id))
         .where(
             Message.order_id == Order.id,
@@ -203,6 +197,18 @@ async def list_orders(
         .correlate(Order)
         .scalar_subquery()
     )
+
+
+@router.get("/orders")
+async def list_orders(
+    db: DB,
+    user: User,
+    status: Status | None = None,
+    sort: Literal["asc", "desc"] = "desc",
+    offset: int = 0,
+    customer_id: int | None = None,
+):
+    unread = unread_count(user)
     stmt = select(Order, unread)
     if not user.admin:
         stmt = stmt.where(Order.customer_id == user.customer_id)
@@ -219,7 +225,7 @@ async def list_orders(
     return [dict(summary(order), unread=count) for order, count in result]
 
 
-@router.get("/customers/{customer_id}")
+@staff_router.get("/customers/{customer_id}")
 async def customer_detail(customer_id: int, db: DB, user: Admin):
     customer = await db.get(Customer, customer_id)
     if not customer:
@@ -236,7 +242,7 @@ async def customer_detail(customer_id: int, db: DB, user: Admin):
 
 
 @router.get("/orders/{order_id}")
-async def detail(order_id: int, db: DB, user: User):
+async def detail(order_id: int, db: DB, user: User, include_chat_files: bool = True):
     order = await accessible(db, user, order_id)
 
     async def rows(model):
@@ -244,8 +250,14 @@ async def detail(order_id: int, db: DB, user: User):
             await db.scalars(select(model).where(model.order_id == order.id).order_by(model.id))
         ).all()
 
+    files = select(Attachment).where(Attachment.order_id == order.id)
+    if not include_chat_files:
+        files = files.where(Attachment.message_id.is_(None))
     result = dict(
         summary(order),
+        unread=await db.scalar(
+            select(unread_count(user)).select_from(Order).where(Order.id == order.id)
+        ),
         email=order.email,
         phone=order.phone,
         description=order.description,
@@ -263,7 +275,7 @@ async def detail(order_id: int, db: DB, user: User):
         ],
         files=[
             {"id": f.id, "name": f.name, "size": f.size, "message_id": f.message_id}
-            for f in await rows(Attachment)
+            for f in await db.scalars(files.order_by(Attachment.id))
         ],
         history=[{"status": e.status, "date": e.created_at} for e in await rows(Event)],
     )
@@ -320,7 +332,7 @@ async def advance(db, order, user, status, offer_id=None):
     return summary(order)
 
 
-@router.post("/orders/{order_id}/status")
+@staff_router.post("/orders/{order_id}/status")
 async def change_status(order_id: int, change: Change, db: DB, user: Admin):
     order = await accessible(db, user, order_id, True)
     if order.version != change.version or change.status not in TRANSITIONS.get(order.status, set()):
@@ -332,7 +344,7 @@ async def change_status(order_id: int, change: Change, db: DB, user: Admin):
     return await advance(db, order, user, change.status)
 
 
-@router.post("/orders/{order_id}/offers")
+@staff_router.post("/orders/{order_id}/offers")
 async def propose(order_id: int, body: Proposal, db: DB, user: Admin):
     order = await accessible(db, user, order_id, True)
     if order.version != body.version or order.status not in {"review", "offered", "declined"}:
@@ -350,7 +362,7 @@ async def propose(order_id: int, body: Proposal, db: DB, user: Admin):
     return await advance(db, order, user, "offered", offer.id)
 
 
-@router.post("/orders/{order_id}/offers/{offer_id}/decision")
+@customer_router.post("/orders/{order_id}/offers/{offer_id}/decision")
 async def decide(order_id: int, offer_id: int, body: Decision, db: DB, user: User):
     if user.admin:
         raise HTTPException(403, "Решение принимает клиент")
@@ -369,7 +381,7 @@ async def decide(order_id: int, offer_id: int, body: Decision, db: DB, user: Use
     return await advance(db, order, user, offer.status, offer.id)
 
 
-@router.post("/orders/{order_id}/sync")
+@staff_router.post("/orders/{order_id}/sync")
 async def retry_disk(order_id: int, db: DB, user: Admin):
     order = await accessible(db, user, order_id, True)
     if settings.storage_provider != "yandex" or order.disk_status == "pending":

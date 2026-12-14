@@ -98,7 +98,7 @@ async def process(db, job):
             await asyncio.to_thread(send, *mail)
     elif job.kind == "admin":
         title = f"Заказ №{payload['order_id']} · {LABELS[payload['status']]}"
-        link = settings.public_url + "/account?order=" + str(payload["order_id"])
+        link = f"{settings.public_url}/{settings.staff_path}?order={payload['order_id']}"
         await asyncio.to_thread(send, settings.admin_email, title, title + "\n" + link)
     else:
         raise ValueError("Invalid job")

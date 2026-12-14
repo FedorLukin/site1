@@ -75,11 +75,6 @@
   padding: 2px 8px;
   border-radius: 14px;
 }
-.workspace .message {
-  margin: 14px 0;
-  border-top: 1px solid var(--border);
-  padding-top: 14px;
-}
 .workspace .file {
   display: block;
   text-decoration: underline;

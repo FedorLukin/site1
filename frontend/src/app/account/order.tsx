@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { api, errorText, post, upload } from "../../api";
+import { useEffect, useState } from "react";
+import { ChatButton, ChatDrawer } from "./chat";
+import { usePortal, errorText } from "../../api";
 
 export const labels: Record<string, string> = {
   pending: "Ожидает обработки",
@@ -51,7 +52,6 @@ type Details = OrderRow & {
   items: { name: string; quantity: number }[];
   offers: { id: number; price_kopecks: number; lead_time: string; comment?: string; status: string }[];
 };
-type Message = { id: number; text: string; created_at: string; is_admin: boolean };
 type Props = {
   id: number;
   admin: boolean;
@@ -62,37 +62,22 @@ type Props = {
 export function OrderView({ id, admin, back, viewCustomer }: Props) {
   const path = "orders/" + id;
   const [order, setOrder] = useState<Details>();
-  const [messages, setMessages] = useState<Message[]>([]);
+  const [chatOpen, setChatOpen] = useState(false);
+  const { api, post, download } = usePortal();
   const [error, setError] = useState("");
   const [refreshError, setRefreshError] = useState("");
   const [busy, setBusy] = useState(false);
   const [declining, setDeclining] = useState(false);
   const [revision, setRevision] = useState(0);
-  const key = useRef("");
-  const last = useRef(0);
-  const read = useRef(0);
-  const chat = useRef<HTMLElement>(null);
-
   useEffect(() => {
+    if (chatOpen) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     async function refresh() {
       try {
         if (document.visibilityState === "visible") {
-          const updates: Message[] = [];
-          let cursor = last.current;
-          while (active) {
-            const page = await api<Message[]>(path + "/messages?after_id=" + cursor);
-            updates.push(...page);
-            if (page.length < 100) break;
-            cursor = page.at(-1)!.id;
-          }
-          const detail = await api<Details>(path);
+          const detail = await api<Details>(path + "?include_chat_files=false");
           if (!active) return;
-          if (updates.length) {
-            last.current = updates.at(-1)!.id;
-            setMessages((previous) => [...previous, ...updates]);
-          }
           setOrder(detail);
           setRefreshError("");
         }
@@ -107,33 +92,7 @@ export function OrderView({ id, admin, back, viewCustomer }: Props) {
       active = false;
       clearTimeout(timer);
     };
-  }, [path, revision]);
-
-  useEffect(() => {
-    const target = chat.current?.querySelector(".message:last-of-type");
-    const latest = messages.at(-1)?.id;
-    if (!target || !latest || latest <= read.current) return;
-    const mark = () => {
-      if (
-        document.visibilityState === "visible" &&
-        target.getBoundingClientRect().top < innerHeight &&
-        target.getBoundingClientRect().bottom > 0
-      ) {
-        post(path + "/read/" + latest, {})
-          .then(() => {
-            read.current = latest;
-          })
-          .catch(() => {});
-      }
-    };
-    const observer = new IntersectionObserver(mark);
-    observer.observe(target);
-    document.addEventListener("visibilitychange", mark);
-    return () => {
-      observer.disconnect();
-      document.removeEventListener("visibilitychange", mark);
-    };
-  }, [messages, path]);
+  }, [path, revision, api, chatOpen]);
 
   async function mutate(action: () => Promise<unknown>) {
     setBusy(true);
@@ -149,24 +108,11 @@ export function OrderView({ id, admin, back, viewCustomer }: Props) {
     }
   }
 
-  function send(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    if (!(data.get("files") as File).name) data.delete("files");
-    mutate(async () => {
-      key.current ||= crypto.randomUUID();
-      await upload(path + "/messages", data, key.current);
-      key.current = "";
-      form.reset();
-    });
-  }
-
   function files(messageId: number | null) {
     return order?.files
       .filter((f) => f.message_id === messageId)
       .map((f) => (
-        <a key={f.id} className="file" href={"/api/v1/files/" + f.id} download>
+        <a key={f.id} className="file" href={download(f.id)} download>
           {f.name}
         </a>
       ));
@@ -187,7 +133,7 @@ export function OrderView({ id, admin, back, viewCustomer }: Props) {
           <div className="row">
             <h1>Заказ №{id}</h1>
             <strong>{labels[status]}</strong>
-            <a href="#chat">Перейти к чату</a>
+            <ChatButton unread={order.unread} open={() => setChatOpen(true)} />
           </div>
           <section className="box">
             <h2>{order.full_name}</h2>
@@ -328,28 +274,7 @@ export function OrderView({ id, admin, back, viewCustomer }: Props) {
               )}
             </fieldset>
           )}
-          <section ref={chat} id="chat" className="box">
-            <h2>Чат по заказу</h2>
-            {messages.map((m) => (
-              <div key={m.id} className="message">
-                <strong>{m.is_admin ? "SlyWork" : "Заказчик"}</strong> · {date(m.created_at)}
-                <p>{m.text}</p>
-                {files(m.id)}
-              </div>
-            ))}
-            <form onSubmit={send}>
-              <fieldset disabled={busy}>
-                <textarea
-                  name="text"
-                  aria-label="Сообщение"
-                  placeholder="Ваше сообщение"
-                  maxLength={5000}
-                />
-                <input type="file" aria-label="Вложения" name="files" multiple />
-                <button className="primary">Отправить сообщение</button>
-              </fieldset>
-            </form>
-          </section>
+          {chatOpen && <ChatDrawer id={id} admin={admin} close={() => setChatOpen(false)} />}
         </>
       )}
       {(error || refreshError) && (

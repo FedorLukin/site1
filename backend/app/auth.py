@@ -6,7 +6,7 @@ from typing import Annotated
 import pyotp
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import delete, select
@@ -17,6 +17,9 @@ from .db import database, settings
 from .models import Account, Customer, Job, LoginSession, Verification
 
 router = APIRouter(prefix="/auth", tags=["Аккаунт"])
+staff_router = APIRouter(prefix="/auth")
+sessions_router = APIRouter(prefix="/auth", tags=["Сессия"])
+STAFF_PREFIX = f"/{settings.staff_path}/api/v1"
 DB = Annotated[AsyncSession, Depends(database)]
 hasher = PasswordHasher()
 dummy_hash = hasher.hash(secrets.token_hex())
@@ -40,13 +43,32 @@ async def get_customer(db: AsyncSession, email: str, full_name: str, phone: str)
     return await db.scalar(select(Customer).where(Customer.email == email).with_for_update())
 
 
-async def session_account(db: DB, sly_session: Annotated[str | None, Cookie()] = None):
-    if not sly_session:
+def staff_request(request: Request) -> bool:
+    return request.scope["path"].startswith(STAFF_PREFIX + "/")
+
+
+def cookie_name(staff: bool) -> str:
+    return "sly_staff" if staff else "sly_session"
+
+
+def session_digest(token: str, staff: bool) -> str:
+    # Preserve customer sessions and invalidate staff tokens from the old shared login.
+    return digest(f"staff:{settings.staff_path}:{token}" if staff else token)
+
+
+async def session_account(db: DB, request: Request):
+    staff = staff_request(request)
+    token = request.cookies.get(cookie_name(staff))
+    if not token:
         return None
     return await db.scalar(
         select(Account)
         .join(LoginSession)
-        .where(LoginSession.digest == digest(sly_session), LoginSession.expires > now())
+        .where(
+            LoginSession.digest == session_digest(token, staff),
+            LoginSession.expires > now(),
+            Account.totp_secret.is_not(None) if staff else Account.totp_secret.is_(None),
+        )
     )
 
 
@@ -77,6 +99,13 @@ class Address(BaseModel):
 
 class Credentials(Address):
     password: str = Field(min_length=10, max_length=128)
+
+
+class Registration(Credentials):
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+class StaffCredentials(Credentials):
     code: str = Field(default="", max_length=6)
 
 
@@ -107,14 +136,17 @@ async def issue_session(db, response, user):
     ttl = 8 * 3600 if user.admin else 7 * 86400
     db.add(
         LoginSession(
-            account_id=user.id, digest=digest(token), expires=now() + timedelta(seconds=ttl)
+            account_id=user.id,
+            digest=session_digest(token, user.admin),
+            expires=now() + timedelta(seconds=ttl),
         )
     )
     await db.execute(delete(LoginSession).where(LoginSession.expires < now()))
     await db.commit()
     response.set_cookie(
-        "sly_session",
+        cookie_name(user.admin),
         token,
+        path=STAFF_PREFIX if user.admin else "/",
         max_age=ttl,
         httponly=True,
         samesite="lax",
@@ -124,7 +156,7 @@ async def issue_session(db, response, user):
 
 
 @router.post("/register")
-async def register(body: Credentials, db: DB, response: Response):
+async def register(body: Registration, db: DB, response: Response):
     email = body.email.lower()
     check = await db.get(Verification, email, with_for_update=True)
     if not check or check.expires <= now() or check.attempts <= 0:
@@ -147,12 +179,12 @@ async def register(body: Credentials, db: DB, response: Response):
     return await issue_session(db, response, user)
 
 
-@router.post("/login")
-async def login(body: Credentials, db: DB, response: Response):
+async def authenticate(db: DB, body: Credentials, *, staff: bool) -> Account:
+    role = Account.totp_secret.is_not(None) if staff else Account.totp_secret.is_(None)
     user = await db.scalar(
-        select(Account).where(Account.email == body.email.lower()).with_for_update()
+        select(Account).where(Account.email == body.email.lower(), role).with_for_update()
     )
-    error = HTTPException(401, "Проверьте почту, пароль и код администратора")
+    error = HTTPException(401, "Проверьте данные для входа")
     try:
         await run_in_threadpool(
             hasher.verify, user.password_hash if user else dummy_hash, body.password
@@ -161,17 +193,28 @@ async def login(body: Credentials, db: DB, response: Response):
         raise error
     if not user:
         raise error
-    if user.admin:
-        otp = pyotp.TOTP(user.totp_secret)
-        instant = now()
-        counter = otp.timecode(instant)
-        if counter <= (user.last_totp or 0) or not otp.verify(body.code, for_time=instant):
-            raise error
-        user.last_totp = counter
+    return user
+
+
+@router.post("/login")
+async def login(body: Credentials, db: DB, response: Response):
+    user = await authenticate(db, body, staff=False)
     return await issue_session(db, response, user)
 
 
-@router.get("/me")
+@staff_router.post("/login")
+async def staff_login(body: StaffCredentials, db: DB, response: Response):
+    user = await authenticate(db, body, staff=True)
+    otp = pyotp.TOTP(user.totp_secret)
+    instant = now()
+    counter = otp.timecode(instant)
+    if counter <= (user.last_totp or 0) or not otp.verify(body.code, for_time=instant):
+        raise HTTPException(401, "Проверьте данные для входа")
+    user.last_totp = counter
+    return await issue_session(db, response, user)
+
+
+@sessions_router.get("/me")
 async def profile(user: User, db: DB):
     customer = await db.get(Customer, user.customer_id) if user.customer_id else None
     return {
@@ -182,10 +225,15 @@ async def profile(user: User, db: DB):
     }
 
 
-@router.post("/logout")
-async def logout(db: DB, response: Response, sly_session: Annotated[str | None, Cookie()] = None):
-    if sly_session:
-        await db.execute(delete(LoginSession).where(LoginSession.digest == digest(sly_session)))
+@sessions_router.post("/logout")
+async def logout(db: DB, request: Request, response: Response):
+    staff = staff_request(request)
+    name = cookie_name(staff)
+    token = request.cookies.get(name)
+    if token:
+        await db.execute(
+            delete(LoginSession).where(LoginSession.digest == session_digest(token, staff))
+        )
         await db.commit()
-    response.delete_cookie("sly_session")
+    response.delete_cookie(name, path=STAFF_PREFIX if staff else "/")
     return {"ok": True}

@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import "@fontsource-variable/manrope";
 import "./globals.css";
-import { Storefront } from "../storefront";
+
 import { company } from "../content";
 
 export const metadata: Metadata = {
@@ -13,9 +13,7 @@ export const metadata: Metadata = {
 export default function Layout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="ru">
-      <body>
-        <Storefront>{children}</Storefront>
-      </body>
+      <body>{children}</body>
     </html>
   );
 }

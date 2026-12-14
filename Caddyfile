@@ -2,7 +2,14 @@
 	request_body {
 		max_size 530MB
 	}
-	handle /api/* {
+	@api path /api/* /{$STAFF_PATH}/api/*
+	@private path /{$STAFF_PATH} /{$STAFF_PATH}/*
+	header @private {
+		X-Robots-Tag "noindex, nofollow"
+		Referrer-Policy "no-referrer"
+		Cache-Control "no-store"
+	}
+	handle @api {
 		reverse_proxy backend:8000
 	}
 	handle {

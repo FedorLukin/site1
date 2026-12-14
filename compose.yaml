@@ -1,6 +1,9 @@
+x-staff-path: &staff-path ${STAFF_PATH:-workbench-7d3f92}
+
 x-app: &app
   build: ./backend
   environment: &env
+    STAFF_PATH: *staff-path
     DATABASE_URL: postgresql+asyncpg://slywork:local_dev@db/slywork
     PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
     STORAGE_PROVIDER: ${STORAGE_PROVIDER:-local}
@@ -69,10 +72,14 @@ services:
 
   frontend:
     build: ./frontend
+    environment:
+      STAFF_PATH: *staff-path
     restart: unless-stopped
 
   gateway:
     image: caddy:2-alpine
+    environment:
+      STAFF_PATH: *staff-path
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
