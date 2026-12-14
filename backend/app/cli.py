@@ -1,7 +1,9 @@
+import argparse
 import asyncio
 from getpass import getpass
 
 import pyotp
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from .auth import Address, hasher
@@ -9,8 +11,19 @@ from .db import sessions
 from .models import Account
 
 
-async def create_admin():
-    email = Address(email=input("Email: ")).email.lower()
+def read_email(argument: str | None) -> str:
+    while True:
+        value = argument if argument is not None else input("Email: ")
+        try:
+            return Address(email=value.strip()).email.lower()
+        except ValidationError:
+            message = "Некорректный email. Проверьте раскладку и введите адрес заново."
+            if argument is not None:
+                raise SystemExit(message) from None
+            print(message)
+
+
+async def create_admin(email: str):
     async with sessions() as db:
         if await db.scalar(select(Account.id).where(Account.email == email)):
             raise SystemExit("Этот адрес занят")
@@ -27,4 +40,9 @@ async def create_admin():
 
 
 if __name__ == "__main__":
-    asyncio.run(create_admin())
+    parser = argparse.ArgumentParser(description="Создание администратора SlyWork")
+    parser.add_argument("--email", help="Email администратора")
+    try:
+        asyncio.run(create_admin(read_email(parser.parse_args().email)))
+    except (EOFError, KeyboardInterrupt):
+        raise SystemExit("Создание администратора прервано.") from None
