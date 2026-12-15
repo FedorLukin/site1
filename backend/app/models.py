@@ -8,6 +8,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Identity,
+    Index,
     UniqueConstraint,
     func,
 )
@@ -64,6 +65,10 @@ class Verification(Base):
 
 class Order(Entity):
     __tablename__ = "orders"
+    __table_args__ = (
+        Index("ix_orders_customer_date", "customer_id", "created_at", "id"),
+        Index("ix_orders_date", "created_at", "id"),
+    )
     customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), index=True)
     request_id: Mapped[UUID] = mapped_column(unique=True)
     fingerprint: Mapped[str]
@@ -103,7 +108,10 @@ class Message(Entity):
     text: Mapped[str]
     is_admin: Mapped[bool]
     request_id: Mapped[UUID]
-    __table_args__ = (UniqueConstraint("order_id", "account_id", "request_id"),)
+    __table_args__ = (
+        UniqueConstraint("order_id", "account_id", "request_id"),
+        Index("ix_messages_order_cursor", "order_id", "id"),
+    )
 
 
 class ReadMark(Base):

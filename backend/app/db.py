@@ -11,6 +11,9 @@ class Settings(BaseSettings):
     database_url: str
     staff_path: str = Field(default="workbench-7d3f92", pattern=r"^[a-z][a-z0-9-]{9,63}$")
     file_root: Path = Path("/data/files")
+    trust_gateway: bool = False
+    yandex_client_id: str = ""
+    yandex_credentials: Path = Path("/data/oauth/disk.json")
     storage_provider: Literal["local", "yandex"] = "local"
     yandex_disk_token: SecretStr = SecretStr("")
     smtp_host: str = "mailpit"

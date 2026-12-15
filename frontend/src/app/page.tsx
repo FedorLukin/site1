@@ -16,11 +16,10 @@ export default function Home() {
             </div>
             <h1>
               Токарная и фрезерная
-              <br /> обработка на ЧПУ
+              <br /> обработка на <span>ЧПУ</span>
             </h1>
             <p>
-              Изготавливаем детали по чертежам, эскизам
-              <br className="desktop" /> и 3D-моделям. Работаем со сталью и цветными металлами.
+              Изготавливаем детали из стали и цветных металлов по вашим чертежам, эскизам и 3D-моделям.
             </p>
             <div className="actions">
               <OrderButton />
@@ -32,30 +31,30 @@ export default function Home() {
         </section>
         <Portfolio />
         <section className="services" id="services">
-          <div className="wrap serviceGrid">
-            <div>
-              <h2>Услуги</h2>
+          <div className="wrap">
+            <h2>Услуги</h2>
+            <div className="serviceGrid">
               {services.map((service) => (
-                <article key={service.title}>
+                <article key={service.photo}>
+                  <div className="servicePhoto">
+                    <Image
+                      src={"/images/" + service.photo + ".webp"}
+                      alt=""
+                      width={900}
+                      height={441}
+                      unoptimized
+                    />
+                  </div>
                   <h3>{service.title}</h3>
                   <p>{service.description}</p>
                 </article>
               ))}
-              <article>
-                <h3>Термообработка</h3>
-                <p>Выполняем закалку и другие виды термообработки по требованиям вашей документации.</p>
-              </article>
             </div>
-            <aside>
-              <h3>Заказ по чертежу</h3>
-              <p>
-                Работаем с конструкционной и нержавеющей сталью, цветными металлами. При необходимости
-                снимем размеры, подготовим 3D-модель и конструкторскую документацию.
-              </p>
-              <p>
-                Для каждой детали мы готовим программу станка. Минимальная сумма заказа —{" "}
-                {company.minimum}.
-              </p>
+            <aside className="estimate">
+              <div>
+                <h3>Нужен чертёж детали?</h3>
+                <p>Снимем размеры с образца, подготовим 3D-модель и конструкторскую документацию.</p>
+              </div>
               <OrderButton />
             </aside>
           </div>

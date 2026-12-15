@@ -3,13 +3,16 @@ import logging
 import smtplib
 from datetime import timedelta
 from email.message import EmailMessage
+from uuid import UUID
 
 import httpx
 from sqlalchemy import delete, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from .auth import digest, now
 from .db import sessions, settings
 from .disk import Disk, sync_order
+from .disk_auth import maintain_tokens
 from .models import (
     Account,
     Attachment,
@@ -79,9 +82,15 @@ async def order_mail(db, payload):
 
 async def process(db, job):
     payload = job.payload
-    if job.kind == "disk":
-        async with httpx.AsyncClient(timeout=90, follow_redirects=False) as client:
-            await sync_order(db, payload["order_id"], Disk(client))
+    if job.kind in ("disk", "restore"):
+        async with httpx.AsyncClient(timeout=90, follow_redirects=False, trust_env=False) as client:
+            disk = await Disk.open(client)
+            if job.kind == "restore":
+                file = await db.get(Attachment, UUID(payload["file_id"]))
+                if file:
+                    await disk.restore(file)
+            else:
+                await sync_order(db, payload["order_id"], disk)
         return
     if job.kind == "code":
         check = await db.get(Verification, payload["email"])
@@ -118,7 +127,7 @@ async def run_one(kinds):
         try:
             async with db.begin_nested():
                 await process(db, job)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - record failures without leaking job data
             job.error = type(exc).__name__
             if isinstance(exc, httpx.HTTPStatusError):
                 job.error += f" HTTP {exc.response.status_code}"
@@ -126,7 +135,7 @@ async def run_one(kinds):
             job.attempts += 1
             if job.attempts <= len(RETRIES):
                 job.due = now() + timedelta(seconds=RETRIES[job.attempts - 1])
-            elif job.kind == "code":
+            elif job.kind in ("code", "restore"):
                 await db.delete(job)
             else:
                 job.due = None
@@ -143,7 +152,7 @@ async def consume(kinds):
         try:
             if not await run_one(kinds):
                 await asyncio.sleep(1)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - isolate the long-running job queues
             logger.error("Worker error: %s", type(exc).__name__)
             await asyncio.sleep(5)
 
@@ -154,7 +163,7 @@ async def cleanup():
             async with sessions.begin() as db:
                 await db.execute(delete(LoginSession).where(LoginSession.expires < now()))
                 await db.execute(delete(Verification).where(Verification.expires < now()))
-        except Exception as exc:
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
             logger.error("Cleanup error: %s", type(exc).__name__)
         await asyncio.sleep(86400)
 
@@ -162,7 +171,9 @@ async def cleanup():
 async def main():
     queues = [cleanup(), consume(["order", "admin", "code"])]
     if settings.storage_provider == "yandex":
-        queues.append(consume(["disk"]))
+        queues.extend([consume(["disk"]), consume(["restore"])])
+        if settings.yandex_client_id:
+            queues.append(maintain_tokens())
     await asyncio.gather(*queues)
 
 

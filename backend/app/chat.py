@@ -3,11 +3,11 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from .auth import DB, User
-from .files import discard, save_files
+from .files import LimitedUploadRoute, discard, save_files
 from .models import Attachment, Message, ReadMark
-from .orders import Key, Uploads, accessible, attach
+from .orders import Key, ResourceId, Uploads, accessible, attach
 
-router = APIRouter(tags=["Переписка"])
+router = APIRouter(route_class=LimitedUploadRoute, tags=["Переписка"])
 
 
 PAGE_SIZE = 40
@@ -15,11 +15,11 @@ PAGE_SIZE = 40
 
 @router.get("/orders/{order_id}/chat")
 async def chat_page(
-    order_id: int,
+    order_id: ResourceId,
     db: DB,
     user: User,
-    before_id: int | None = Query(None, gt=0),
-    after_id: int | None = Query(None, ge=0),
+    before_id: int | None = Query(None, gt=0, le=2**63 - 1),
+    after_id: int | None = Query(None, ge=0, le=2**63 - 1),
 ):
     await accessible(db, user, order_id)
     if after_id is not None and before_id is not None:
@@ -94,7 +94,9 @@ async def chat_page(
 
 
 @router.get("/orders/{order_id}/messages")
-async def messages(order_id: int, db: DB, user: User, after_id: int = 0):
+async def messages(
+    order_id: ResourceId, db: DB, user: User, after_id: int = Query(0, ge=0, le=2**63 - 1)
+):
     await accessible(db, user, order_id)
     rows = await db.scalars(
         select(Message)
@@ -110,13 +112,15 @@ async def messages(order_id: int, db: DB, user: User, after_id: int = 0):
 
 @router.post("/orders/{order_id}/messages", status_code=201)
 async def send(
-    order_id: int,
+    order_id: ResourceId,
     db: DB,
     user: User,
     key: Key,
     text: str = Form("", max_length=5000),
     files: Uploads = None,
 ):
+    if chr(0) in text:
+        raise HTTPException(422, "Недопустимый символ в сообщении")
     if not text.strip() and not files:
         raise HTTPException(422, "Введите сообщение или прикрепите файл")
     order = await accessible(db, user, order_id, True)
@@ -149,7 +153,7 @@ async def send(
 
 
 @router.post("/orders/{order_id}/read/{message_id}")
-async def mark_read(order_id: int, message_id: int, db: DB, user: User):
+async def mark_read(order_id: ResourceId, message_id: ResourceId, db: DB, user: User):
     await accessible(db, user, order_id)
     message = await db.get(Message, message_id)
     if not message or message.order_id != order_id:

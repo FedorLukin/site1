@@ -1,11 +1,17 @@
+import argparse
 import asyncio
+import hashlib
+import os
 import re
+import shutil
+import tempfile
 from pathlib import Path
 
 import httpx
 from sqlalchemy import select
 
 from .db import settings
+from .disk_auth import connect, credentials
 from .models import Attachment, Customer, Message, Order
 
 API = "https://cloud-api.yandex.net/v1/disk/resources"
@@ -17,9 +23,35 @@ async def stream(path: Path):
             yield chunk
 
 
+def transfer_url(href: str, *, download=False):
+    url = httpx.URL(href)
+    host = url.host.lower()
+    if (
+        url.scheme != "https"
+        or url.userinfo
+        or url.port not in (None, 443)
+        or not host.endswith((".yandex.net", ".yandex.ru", ".yandex.com"))
+    ):
+        raise ValueError("Недопустимый адрес хранилища")
+    if download and host not in {
+        "downloader.disk.yandex.ru",
+        "downloader.disk.yandex.com",
+        "downloader.disk.yandex.net",
+        "downloader.dst.yandex.ru",
+        "downloader.dst.yandex.net",
+        "downloader.dst.yandex.com",
+    }:
+        raise ValueError("Недопустимый адрес загрузчика")
+    return url
+
+
 class Disk:
-    def __init__(self, client: httpx.AsyncClient):
-        token = settings.yandex_disk_token.get_secret_value()
+    @classmethod
+    async def open(cls, client):
+        return cls(client, await credentials(client))
+
+    def __init__(self, client: httpx.AsyncClient, token=None):
+        token = token or settings.yandex_disk_token.get_secret_value()
         if not token:
             raise RuntimeError("Укажите YANDEX_DISK_TOKEN в .env")
         self.client = client
@@ -47,12 +79,11 @@ class Disk:
                 API + "/upload", headers=self.auth, params={"path": path, "overwrite": "false"}
             )
             response.raise_for_status()
-            href = response.json()["href"]
-            if httpx.URL(href).scheme != "https":
-                raise ValueError("Invalid upload URL")
+            href = transfer_url(response.json()["href"])
             # The upload URL carries its own authorization.
             uploaded = await self.client.put(
                 href,
+                follow_redirects=False,
                 content=stream(settings.file_root / str(file.id)),
                 headers={"Content-Length": str(file.size)},
             )
@@ -64,6 +95,58 @@ class Disk:
             or metadata.get("size") != file.size
         ):
             raise ValueError("Uploaded file verification failed")
+
+    async def restore(self, file):
+        root = settings.file_root
+        destination = root / str(file.id)
+        if destination.is_file() and destination.stat().st_size == file.size:
+            return
+        if not file.disk_path or not file.disk_path.startswith("app:/Клиенты/"):
+            raise ValueError("Отсутствует путь к резервной копии")
+        root.mkdir(exist_ok=True, parents=True)
+        if shutil.disk_usage(root).free < file.size + 256 * 1024**2:
+            raise OSError("Недостаточно места для восстановления")
+        # Never persist signed URLs. Every job attempt obtains a fresh one.
+        response = await self.client.get(
+            API + "/download", headers=self.auth, params={"path": file.disk_path}
+        )
+        response.raise_for_status()
+        url = transfer_url(response.json()["href"], download=True)
+        for hop in range(4):
+            # The signed storage redirect must never receive the account token.
+            headers = self.auth if hop == 0 else {}
+            async with self.client.stream(
+                "GET", url, headers=headers, follow_redirects=False
+            ) as remote:
+                if remote.status_code in {301, 302, 303, 307, 308}:
+                    url = transfer_url(str(url.join(remote.headers["location"])))
+                    if not url.host.endswith(".storage.yandex.net"):
+                        raise ValueError("Недопустимое перенаправление Диска")
+                    continue
+                remote.raise_for_status()
+                await verified_copy(remote, destination, file)
+                return
+        raise ValueError("Слишком много перенаправлений")
+
+
+async def verified_copy(remote, destination, file):
+    checksum = hashlib.sha256()
+    size = 0
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as tmp:
+        try:
+            async for chunk in remote.aiter_bytes(1024 * 1024):
+                size += len(chunk)
+                if size > file.size:
+                    raise ValueError("Размер копии превышает ожидаемый")
+                checksum.update(chunk)
+                await asyncio.to_thread(tmp.write, chunk)
+            if size != file.size or checksum.hexdigest() != file.sha256:
+                raise ValueError("Контрольная сумма файла не совпадает")
+            tmp.flush()
+            await asyncio.to_thread(os.fsync, tmp.fileno())
+            os.replace(tmp.name, destination)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
 
 
 async def sync_order(db, order_id, disk):
@@ -97,11 +180,29 @@ async def sync_order(db, order_id, disk):
 
 
 async def check():
-    async with httpx.AsyncClient(timeout=20) as client:
-        root = await Disk(client).metadata("app:/")
-        if not root or root["type"] != "dir":
-            raise SystemExit("Папка приложения недоступна")
-        print("Папка приложения доступна:", root["path"])
+    parser = argparse.ArgumentParser(description="Подключение Яндекс Диска")
+    parser.add_argument("command", choices=["check", "connect"], default="check", nargs="?")
+    command = parser.parse_args().command
+    try:
+        async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
+            if command == "connect":
+                await connect(client)
+            disk = await Disk.open(client)
+            root = await disk.metadata("app:/")
+            if not root or root["type"] != "dir":
+                raise SystemExit("Папка приложения недоступна")
+            print("Папка приложения доступна:", root["path"])
+    except httpx.HTTPStatusError as exc:
+        raise SystemExit(
+            f"Яндекс вернул HTTP {exc.response.status_code}. Проверьте доступ и настройки приложения."
+        ) from None
+    except FileNotFoundError:
+        raise SystemExit("Сначала выполните python -m app.disk connect") from None
+    except (httpx.HTTPError, ValueError, RuntimeError, KeyError) as exc:
+        raise SystemExit(
+            "Не удалось подключиться к Диску. Проверьте сеть и параметры OAuth. "
+            + type(exc).__name__
+        ) from None
 
 
 if __name__ == "__main__":

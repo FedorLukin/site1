@@ -1,10 +1,12 @@
+import asyncio
 import hashlib
 import json
 from typing import Annotated, Literal
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import Path as PathParam
 from fastapi.responses import FileResponse
 from pydantic import (
     BaseModel,
@@ -14,11 +16,11 @@ from pydantic import (
     ValidationError,
     field_validator,
 )
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, select, update
 
 from .auth import DB, Admin, OptionalUser, User, enqueue, get_customer, now
 from .db import settings
-from .files import discard, save_files
+from .files import LimitedUploadRoute, discard, save_files
 from .models import (
     Account,
     Attachment,
@@ -33,8 +35,9 @@ from .models import (
 )
 
 router = APIRouter(tags=["Заказы"])
-customer_router = APIRouter(tags=["Заказы"])
+customer_router = APIRouter(route_class=LimitedUploadRoute, tags=["Заказы"])
 staff_router = APIRouter()
+ResourceId = Annotated[int, PathParam(gt=0, le=2**63 - 1)]
 Key = Annotated[UUID, Header(alias="Idempotency-Key")]
 Uploads = Annotated[list[UploadFile] | None, File()]
 Status = Literal[
@@ -132,6 +135,8 @@ async def create_order(
         raise HTTPException(
             422, "Проверьте " + labels.get(field[0] if field else "", "данные заказа")
         )
+    if any(chr(0) in field for field in [draft.description, *(part.name for part in draft.items)]):
+        raise HTTPException(422, "Недопустимый символ в заказе")
     draft.email = draft.email.lower()
     if user and not user.admin and user.email != draft.email:
         raise HTTPException(422, "Используйте почту своего аккаунта")
@@ -142,7 +147,7 @@ async def create_order(
         ).encode()
     ).hexdigest()
     # Serialize retries even before the first transaction has inserted an order.
-    await db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": key.int % 2**63})
+    await db.execute(select(func.pg_advisory_xact_lock(key.int % 2**63)))
     previous = await db.scalar(select(Order).where(Order.request_id == key))
     if previous:
         discard(attachments)
@@ -170,12 +175,12 @@ async def create_order(
     return {"id": order.id}
 
 
-def summary(order):
+def summary(order, *, staff=False):
     return {
         "id": order.id,
         "status": order.status,
         "created_at": order.created_at,
-        "full_name": order.full_name,
+        **({"full_name": order.full_name} if staff else {}),
         "version": order.version,
     }
 
@@ -205,15 +210,32 @@ async def list_orders(
     user: User,
     status: Status | None = None,
     sort: Literal["asc", "desc"] = "desc",
-    offset: int = 0,
-    customer_id: int | None = None,
+    offset: int = Query(0, ge=0, le=2**31 - 1),
+    customer_id: int | None = Query(None, gt=0, le=2**63 - 1),
+    bucket: Literal["current", "archive"] | None = None,
 ):
-    unread = unread_count(user)
-    stmt = select(Order, unread)
+    scope = []
     if not user.admin:
-        stmt = stmt.where(Order.customer_id == user.customer_id)
+        scope.append(Order.customer_id == user.customer_id)
     elif customer_id is not None:
-        stmt = stmt.where(Order.customer_id == customer_id)
+        scope.append(Order.customer_id == customer_id)
+    quantity = select(func.sum(Item.quantity)).where(Item.order_id == Order.id).scalar_subquery()
+    stmt = select(Order, unread_count(user), quantity).where(*scope)
+    if bucket:
+        # Keep tab totals independent of the staff status filter and pagination.
+        by_status = dict(
+            (
+                await db.execute(
+                    select(Order.status, func.count()).where(*scope).group_by(Order.status)
+                )
+            ).all()
+        )
+        # Declined offers can be revised. Ready orders still await handover.
+        closed = ("delivered", "rejected")
+        archive = sum(by_status.get(key, 0) for key in closed)
+        current = sum(by_status.values()) - archive
+        archived = Order.status.in_(closed)
+        stmt = stmt.where(archived if bucket == "archive" else ~archived)
     if status:
         stmt = stmt.where(Order.status == status)
     ordering = (
@@ -222,11 +244,20 @@ async def list_orders(
         else (Order.created_at.desc(), Order.id.desc())
     )
     result = await db.execute(stmt.order_by(*ordering).offset(max(0, offset)).limit(50))
-    return [dict(summary(order), unread=count) for order, count in result]
+    rows = [
+        dict(summary(order, staff=user.admin), unread=count, quantity=total)
+        for order, count, total in result
+    ]
+    if bucket:
+        page = {"orders": rows, "current": current, "archive": archive}
+        if user.admin:
+            page["by_status"] = by_status
+        return page
+    return rows
 
 
 @staff_router.get("/customers/{customer_id}")
-async def customer_detail(customer_id: int, db: DB, user: Admin):
+async def customer_detail(customer_id: ResourceId, db: DB, user: Admin):
     customer = await db.get(Customer, customer_id)
     if not customer:
         raise HTTPException(404, "Клиент не найден")
@@ -242,7 +273,7 @@ async def customer_detail(customer_id: int, db: DB, user: Admin):
 
 
 @router.get("/orders/{order_id}")
-async def detail(order_id: int, db: DB, user: User, include_chat_files: bool = True):
+async def detail(order_id: ResourceId, db: DB, user: User, include_chat_files: bool = True):
     order = await accessible(db, user, order_id)
 
     async def rows(model):
@@ -254,12 +285,10 @@ async def detail(order_id: int, db: DB, user: User, include_chat_files: bool = T
     if not include_chat_files:
         files = files.where(Attachment.message_id.is_(None))
     result = dict(
-        summary(order),
+        summary(order, staff=user.admin),
         unread=await db.scalar(
             select(unread_count(user)).select_from(Order).where(Order.id == order.id)
         ),
-        email=order.email,
-        phone=order.phone,
         description=order.description,
         rejection_reason=order.rejection_reason,
         items=[{"name": p.name, "quantity": p.quantity} for p in await rows(Item)],
@@ -280,7 +309,12 @@ async def detail(order_id: int, db: DB, user: User, include_chat_files: bool = T
         history=[{"status": e.status, "date": e.created_at} for e in await rows(Event)],
     )
     if user.admin:
-        result.update(customer_id=order.customer_id, disk_status=order.disk_status)
+        result.update(
+            customer_id=order.customer_id,
+            disk_status=order.disk_status,
+            email=order.email,
+            phone=order.phone,
+        )
         if order.disk_folder:
             base = "https://disk.yandex.ru/client/disk/"
             result.update(
@@ -297,8 +331,34 @@ async def download(file_id: UUID, db: DB, user: User):
         raise HTTPException(404)
     await accessible(db, user, file.order_id)
     path = settings.file_root / str(file.id)
-    if not path.is_file():
-        raise HTTPException(503, "Файл временно недоступен")
+
+    def available():
+        try:
+            return path.is_file() and path.stat().st_size == file.size
+        except FileNotFoundError:
+            return False
+
+    if not available() and file.disk_path and settings.storage_provider == "yandex":
+        # Serialize only job creation. The HTTP wait must not hold a DB connection.
+        await db.scalar(select(Attachment.id).where(Attachment.id == file.id).with_for_update())
+        pending = await db.scalar(
+            select(Job.id)
+            .where(Job.kind == "restore", Job.payload["file_id"].as_string() == str(file.id))
+            .limit(1)
+        )
+        if not pending and not available():
+            enqueue(db, "restore", file_id=str(file.id))
+        await db.commit()
+        for _ in range(60):
+            if available():
+                break
+            await asyncio.sleep(0.25)
+    if not available():
+        raise HTTPException(
+            503,
+            "Файл временно недоступен. Повторите скачивание через минуту.",
+            headers={"Retry-After": "60"},
+        )
     return FileResponse(
         path,
         filename=file.name,
@@ -310,18 +370,18 @@ async def download(file_id: UUID, db: DB, user: User):
 class Change(BaseModel):
     version: int
     status: Status
-    reason: str = Field(default="", max_length=2000)
+    reason: str = Field(default="", max_length=2000, pattern=r"^[^\x00]*$")
 
 
 class Proposal(BaseModel):
     version: int
     price_kopecks: int = Field(strict=True, gt=0, le=10**14)
-    lead_time: str = Field(min_length=1, max_length=200)
+    lead_time: str = Field(min_length=1, max_length=200, pattern=r"^[^\x00]*$")
 
 
 class Decision(BaseModel):
     accepted: bool = Field(strict=True)
-    comment: str = Field(default="", max_length=2000)
+    comment: str = Field(default="", max_length=2000, pattern=r"^[^\x00]*$")
 
 
 async def advance(db, order, user, status, offer_id=None):
@@ -333,7 +393,7 @@ async def advance(db, order, user, status, offer_id=None):
 
 
 @staff_router.post("/orders/{order_id}/status")
-async def change_status(order_id: int, change: Change, db: DB, user: Admin):
+async def change_status(order_id: ResourceId, change: Change, db: DB, user: Admin):
     order = await accessible(db, user, order_id, True)
     if order.version != change.version or change.status not in TRANSITIONS.get(order.status, set()):
         raise HTTPException(409, "Этот переход недоступен. Обновите заказ")
@@ -345,7 +405,7 @@ async def change_status(order_id: int, change: Change, db: DB, user: Admin):
 
 
 @staff_router.post("/orders/{order_id}/offers")
-async def propose(order_id: int, body: Proposal, db: DB, user: Admin):
+async def propose(order_id: ResourceId, body: Proposal, db: DB, user: Admin):
     order = await accessible(db, user, order_id, True)
     if order.version != body.version or order.status not in {"review", "offered", "declined"}:
         raise HTTPException(409, "Обновите заказ")
@@ -363,7 +423,7 @@ async def propose(order_id: int, body: Proposal, db: DB, user: Admin):
 
 
 @customer_router.post("/orders/{order_id}/offers/{offer_id}/decision")
-async def decide(order_id: int, offer_id: int, body: Decision, db: DB, user: User):
+async def decide(order_id: ResourceId, offer_id: ResourceId, body: Decision, db: DB, user: User):
     if user.admin:
         raise HTTPException(403, "Решение принимает клиент")
     order = await accessible(db, user, order_id, True)
@@ -382,7 +442,7 @@ async def decide(order_id: int, offer_id: int, body: Decision, db: DB, user: Use
 
 
 @staff_router.post("/orders/{order_id}/sync")
-async def retry_disk(order_id: int, db: DB, user: Admin):
+async def retry_disk(order_id: ResourceId, db: DB, user: Admin):
     order = await accessible(db, user, order_id, True)
     if settings.storage_provider != "yandex" or order.disk_status == "pending":
         raise HTTPException(409, "Синхронизация отключена или уже выполняется")

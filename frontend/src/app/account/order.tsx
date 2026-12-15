@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { FileText, Info, ArrowLeft } from "lucide-react";
 import { ChatButton, ChatDrawer } from "./chat";
 import { usePortal, errorText } from "../../api";
 
@@ -13,6 +14,73 @@ export const labels: Record<string, string> = {
   delivered: "Сдано",
   rejected: "Отказано",
 };
+const steps: Record<string, [number, string]> = {
+  pending: [1, "Заявку получили. Специалист скоро проверит чертежи и описание."],
+  review: [2, "Проверяем документацию, подбираем технологию и рассчитываем стоимость."],
+  offered: [3, "Стоимость и сроки готовы. Откройте заказ, чтобы ответить на предложение."],
+  declined: [3, "Предложение отклонено. Новые условия можно обсудить в чате."],
+  accepted: [4, "Условия согласованы. Идёт подготовка к производству."],
+  in_progress: [5, "Изготавливаем детали по согласованной документации."],
+  ready: [6, "Детали готовы. Согласуйте выдачу в чате."],
+  delivered: [7, "Детали переданы заказчику. Переписка и файлы доступны в архиве."],
+  rejected: [7, "Мастерская отказала в изготовлении. Причина указана в заказе."],
+};
+export function pieces(total: number) {
+  const form = new Intl.PluralRules("ru").select(total);
+  return (
+    total.toLocaleString("ru-RU") +
+    " " +
+    (form === "one" ? "деталь" : form === "few" ? "детали" : "деталей")
+  );
+}
+export function StatusProgress({ status }: { status: string }) {
+  const [step, tip] = steps[status] ?? [0, "Уточните состояние заказа в чате."];
+  const [show, setShow] = useState(false);
+  const [dismissed, setDismissed] = useState(false);
+  return (
+    <div className="orderProgress" data-status={status} data-hide={dismissed}>
+      <button
+        type="button"
+        className="progressLabel"
+        aria-expanded={show}
+        aria-label={labels[status] + ". " + tip}
+        onClick={() => {
+          setShow(!show);
+          setDismissed(show);
+        }}
+        onMouseLeave={() => setDismissed(false)}
+        onBlur={() => {
+          setShow(false);
+          setDismissed(false);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            setShow(false);
+            setDismissed(true);
+          }
+        }}
+      >
+        {labels[status]}
+        <Info size={15} />
+      </button>
+      <div className="tooltip" role="tooltip">
+        {tip}
+      </div>
+      <div
+        role="progressbar"
+        aria-label="Этап заказа"
+        aria-valuetext={labels[status]}
+        aria-valuenow={step}
+        aria-valuemax={7}
+        className="meter"
+      >
+        {Array.from({ length: 7 }, (_, i) => (
+          <i key={i} data-filled={i < step} />
+        ))}
+      </div>
+    </div>
+  );
+}
 const next: Record<string, string> = {
   pending: "review",
   accepted: "in_progress",
@@ -34,15 +102,16 @@ export function date(value: string) {
 export type OrderRow = {
   id: number;
   status: string;
-  full_name: string;
+  full_name?: string;
+  quantity: number;
   created_at: string;
   unread: number;
 };
-type Details = OrderRow & {
+type Details = Omit<OrderRow, "quantity"> & {
   version: number;
   description: string;
-  email: string;
-  phone: string;
+  email?: string;
+  phone?: string;
   rejection_reason?: string;
   customer_id: number;
   disk_status: string;
@@ -113,6 +182,7 @@ export function OrderView({ id, admin, back, viewCustomer }: Props) {
       .filter((f) => f.message_id === messageId)
       .map((f) => (
         <a key={f.id} className="file" href={download(f.id)} download>
+          <FileText size={17} />
           {f.name}
         </a>
       ));
@@ -126,32 +196,42 @@ export function OrderView({ id, admin, back, viewCustomer }: Props) {
   return (
     <>
       <button className="action" onClick={back}>
-        ← К списку заказов
+        <ArrowLeft size={17} /> К списку заказов
       </button>
       {order && (
         <>
-          <div className="row">
-            <h1>Заказ №{id}</h1>
-            <strong>{labels[status]}</strong>
+          <div className="row orderTitle">
+            <div>
+              <h1>Заказ №{id}</h1>
+              <div className="orderMeta">
+                {date(order.created_at)} ·{" "}
+                {pieces(order.items.reduce((n, item) => n + item.quantity, 0))}
+              </div>
+            </div>
+            <StatusProgress status={status} />
             <ChatButton unread={order.unread} open={() => setChatOpen(true)} />
           </div>
-          <section className="box">
-            <h2>{order.full_name}</h2>
-            <p>
-              {order.phone} · {order.email}
-            </p>
+          <section className="box orderDetails">
             {admin && (
-              <button className="action" onClick={() => viewCustomer(order.customer_id)}>
-                Все заказы клиента
-              </button>
+              <div className="clientData">
+                <h3>{order.full_name}</h3>
+                <p>
+                  {order.phone} · {order.email}
+                </p>
+                <button className="action" onClick={() => viewCustomer(order.customer_id)}>
+                  Все заказы клиента
+                </button>
+              </div>
             )}
-            <p>{order.description}</p>
+            <h2>Состав заказа</h2>
+            {order.description && <p>{order.description}</p>}
             {order.items.map((item, i) => (
-              <div key={i}>
-                {item.name} — {item.quantity} шт.
+              <div className="partLine" key={i}>
+                <span>{item.name}</span>
+                <strong>{item.quantity.toLocaleString("ru-RU")} шт.</strong>
               </div>
             ))}
-            {files(null)}
+            {order.files.length > 0 && <div className="attachments">{files(null)}</div>}
             {order.rejection_reason && <p>Причина отказа — {order.rejection_reason}</p>}
             {admin && (
               <div className="row">
@@ -179,11 +259,23 @@ export function OrderView({ id, admin, back, viewCustomer }: Props) {
             )}
           </section>
           {offer && (
-            <section className="box" key={offer.id}>
-              <h2>Предложение</h2>
-              <p>
-                {(offer.price_kopecks / 100).toLocaleString("ru-RU")} ₽ · {offer.lead_time}
-              </p>
+            <section className="box terms" key={offer.id}>
+              <h2>
+                {offer.status === "declined"
+                  ? "Отклонённое предложение"
+                  : offer.status === "accepted"
+                    ? "Согласованные условия"
+                    : "Предложение"}
+              </h2>
+              <div className="priceLead">
+                <div>
+                  Стоимость за весь заказ
+                  <strong>{(offer.price_kopecks / 100).toLocaleString("ru-RU")} ₽</strong>
+                </div>
+                <div>
+                  Срок изготовления<strong>{offer.lead_time}</strong>
+                </div>
+              </div>
               {offer.comment && <p>{offer.comment}</p>}
               {!admin && status === "offered" && (
                 <>

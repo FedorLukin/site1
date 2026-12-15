@@ -1,16 +1,3 @@
-.workspace .orderInfo {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  justify-content: space-between;
-  flex: 1;
-  text-align: left;
-  min-height: 44px;
-  flex-wrap: wrap;
-}
-.orderInfo:hover {
-  color: var(--blue);
-}
 .chatButton {
   display: inline-flex;
   align-items: center;
@@ -279,11 +266,7 @@ dialog.chatDrawer {
   .composer {
     padding-inline: 10px;
   }
-  .workspace .orderInfo {
-    display: grid;
-    gap: 8px;
-    width: 100%;
-  }
+
   .orderRow .chatButton {
     width: 100%;
   }

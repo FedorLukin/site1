@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, type FormEvent } from "react";
+import { useState, useRef, useEffect, type FormEvent, type ReactNode } from "react";
 import { Download, Minus, Plus, Trash2 } from "lucide-react";
 import { api, errorText, upload, type Profile } from "./api";
 import { company } from "./content";
@@ -7,11 +7,12 @@ function newItem(id: number) {
   return { id, name: "Деталь " + id, quantity: "1" };
 }
 
-export function OrderDraft() {
+export function OrderDraft({ closeButton }: { closeButton: ReactNode }) {
   const [items, setItems] = useState([newItem(1)]);
   const nextId = useRef(2);
 
   function update(id: number, patch: { name?: string; quantity?: string }) {
+    key.current = "";
     setItems((rows) => rows.map((item) => (item.id === id ? { ...item, ...patch } : item)));
   }
 
@@ -74,6 +75,7 @@ export function OrderDraft() {
   if (number)
     return (
       <>
+        {closeButton}
         <h2 id="panel-title">Заказ №{number} принят</h2>
         <p>
           Подтверждение придёт на почту.{" "}
@@ -96,21 +98,28 @@ export function OrderDraft() {
     const lines = [
       "Черновик заказа",
       String(form.get("description")),
-      ...items.map((item) => (item.name.trim() || "Деталь " + item.id) + " — " + item.quantity + " шт."),
+      ...items.map(
+        (item) => (item.name.trim() || "Деталь " + item.id) + " — " + item.quantity + " шт.",
+      ),
       "Имена вложений (файлы прикладываются отдельно)",
       ...form.getAll("files").map((file) => (file as File).name),
       ...["customer", "phone", "email"].map((key) => String(form.get(key))),
     ];
     const link = document.createElement("a");
-    link.href = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/plain;charset=utf-8" }));
+    link.href = URL.createObjectURL(
+      new Blob([lines.join("\n")], { type: "text/plain;charset=utf-8" }),
+    );
     link.download = "Заказ.txt";
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   }
 
   return (
-    <form ref={formRef} onSubmit={submit}>
-      <h2 id="panel-title">Оформить заказ</h2>
+    <form ref={formRef} onSubmit={submit} onChange={() => (key.current = "")}>
+      <div className="draftHeading">
+        <h2 id="panel-title">Оформить заказ</h2>
+        {closeButton}
+      </div>
       <p>Минимальная сумма заказа — {company.minimum}.</p>
       <fieldset disabled={sending} className="fields">
         <label>
@@ -128,6 +137,7 @@ export function OrderDraft() {
             <div className="part" key={item.id}>
               <input
                 aria-label={"Наименование детали " + item.id}
+                maxLength={150}
                 value={item.name}
                 onChange={(e) => update(item.id, { name: e.target.value })}
               />
@@ -144,6 +154,7 @@ export function OrderDraft() {
                   aria-label={"Количество детали " + item.id}
                   type="number"
                   min="1"
+                  max="2147483647"
                   required
                   value={item.quantity}
                   onChange={(e) => update(item.id, { quantity: e.target.value })}
@@ -160,7 +171,10 @@ export function OrderDraft() {
                 type="button"
                 aria-label="Удалить деталь"
                 disabled={items.length === 1}
-                onClick={() => setItems(items.filter((row) => row.id !== item.id))}
+                onClick={() => {
+                  key.current = "";
+                  setItems(items.filter((row) => row.id !== item.id));
+                }}
               >
                 <Trash2 size={17} />
               </button>
@@ -169,7 +183,11 @@ export function OrderDraft() {
           <button
             type="button"
             className="add"
-            onClick={() => setItems([...items, newItem(nextId.current++)])}
+            disabled={items.length >= 100}
+            onClick={() => {
+              key.current = "";
+              setItems([...items, newItem(nextId.current++)]);
+            }}
           >
             <Plus size={18} />
             Добавить деталь

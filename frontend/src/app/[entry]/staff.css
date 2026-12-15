@@ -44,3 +44,24 @@
   margin-top: 24px;
   min-height: 50px;
 }
+.staffFilters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 0 clamp(14px, 2vw, 26px) 18px;
+}
+.staffFilters button {
+  padding: 7px 12px;
+  font-size: 13px;
+  font-weight: 650;
+  color: #52657c;
+  border-radius: 20px;
+  background: #f3f6fa;
+}
+.staffFilters button:hover {
+  color: var(--blue);
+}
+.staffFilters button[aria-pressed="true"] {
+  color: #fff;
+  background: #174fcc;
+}

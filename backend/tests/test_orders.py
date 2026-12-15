@@ -168,7 +168,7 @@ async def test_guest_through_delivery(sandbox):
         sent = await staff.post(
             path + "/messages",
             data={"text": "Схема"},
-            files={"files": ("схема.pdf", b"example")},
+            files={"files": ("схема.pdf", b"%PDF-1.6 example")},
             headers={"Idempotency-Key": str(uuid4())},
         )
         assert sent.status_code == 201
@@ -201,7 +201,7 @@ async def test_disk_resume_and_email_outage(sandbox, monkeypatch):
     uploads = []
 
     def yandex(req):
-        if req.url.host == "upload.example.org":
+        if req.url.host == "uploader1d.dst.yandex.net":
             assert "authorization" not in req.headers
             content = req.content
             remote[uploads[-1]] = {
@@ -213,7 +213,7 @@ async def test_disk_resume_and_email_outage(sandbox, monkeypatch):
         path = req.url.params["path"]
         if req.url.path.endswith("/upload"):
             uploads.append(path)
-            return httpx.Response(200, json={"href": "https://upload.example.org/file"})
+            return httpx.Response(200, json={"href": "https://uploader1d.dst.yandex.net/file"})
         if req.method == "PUT":
             if path in remote:
                 return httpx.Response(409)
@@ -355,7 +355,7 @@ async def test_chat_pages_permissions_files_and_read_marks(sandbox):
         older = (await owner.get(path + f"/chat?before_id={before}")).json()
         assert older["messages"][-1]["text"] == "41"
         key = {"Idempotency-Key": str(uuid4())}
-        files = {"files": ("схема.pdf", b"drawing")}
+        files = {"files": ("схема.pdf", b"%PDF-1.6 drawing")}
         sent = await staff.post(path + "/messages", files=files, headers=key)
         retry = await staff.post(path + "/messages", files=files, headers=key)
         assert sent.status_code == retry.status_code == 201 and sent.json() == retry.json()
@@ -365,6 +365,209 @@ async def test_chat_pages_permissions_files_and_read_marks(sandbox):
         assert len(latest) == 1 and "admin@example.org" not in str(latest)
         attached = latest[0]["files"][0]
         assert attached["name"] == "схема.pdf"
-        assert (await owner.get("files/" + attached["id"])).content == b"drawing"
+        assert (await owner.get("files/" + attached["id"])).content == b"%PDF-1.6 drawing"
         assert (await other.get("files/" + attached["id"])).status_code == 404
         assert len((await owner.get(path + "?include_chat_files=false")).json()["files"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_order_groups_privacy_sorting_and_input(sandbox):
+    async with browser() as owner, browser() as other, browser(staff=True) as staff:
+        await register(owner, "test@example.org", sandbox)
+        await register(other, "second@example.org", sandbox)
+        await admin(staff)
+        ids = [(await submit(owner, str(uuid4()))).json()["id"] for _ in range(4)]
+        async with sessions.begin() as db:
+            for oid, state in zip(ids, ("ready", "delivered", "declined", "rejected"), strict=True):
+                (await db.get(Order, oid)).status = state
+        current = (await owner.get("orders?bucket=current&sort=asc")).json()
+        assert (current["current"], current["archive"]) == (2, 2)
+        assert [o["id"] for o in current["orders"]] == [ids[0], ids[2]]
+        assert current["orders"][0]["quantity"] == 101
+        filtered = (await staff.get("orders?bucket=current&status=ready")).json()
+        assert (filtered["current"], filtered["archive"]) == (2, 2)
+        assert [o["id"] for o in filtered["orders"]] == [ids[0]]
+        assert filtered["by_status"]["ready"] == 1
+        assert filtered["by_status"]["rejected"] == 1
+        archive = (await owner.get("orders?bucket=archive")).json()
+        assert [o["id"] for o in archive["orders"]] == [ids[3], ids[1]]
+        assert (await other.get("orders?bucket=current&customer_id=1")).json() == {
+            "current": 0,
+            "archive": 0,
+            "orders": [],
+        }
+        detail = f"orders/{ids[0]}"
+        assert not {"email", "phone", "full_name"}.intersection((await owner.get(detail)).json())
+        assert (await staff.get(detail)).json()["email"] == "test@example.org"
+        for query in [
+            {"sort": "newest"},
+            {"bucket": "closed"},
+            {"customer_id": "1+1"},
+            {"offset": -1},
+            {"status": "open"},
+        ]:
+            assert (await owner.get("orders", params=query)).status_code == 422
+        assert (await owner.get("orders/" + str(2**100))).status_code == 422
+        message = "Заказ O'Connor — M12; допуск <0,01 мм"
+        assert (
+            await owner.post(
+                detail + "/messages",
+                data={"text": message},
+                headers={"Idempotency-Key": str(uuid4())},
+            )
+        ).status_code == 201
+        assert (await staff.get(detail + "/chat")).json()["messages"][0]["text"] == message
+
+
+@pytest.mark.asyncio
+async def test_request_guards(sandbox):
+    async with browser() as client:
+        for headers in [
+            {"origin": "https://external.example.org"},
+            {"sec-fetch-site": "cross-site"},
+            {"x-slywork": "0"},
+        ]:
+            assert (
+                await client.post(
+                    "auth/code", headers=headers, json={"email": "visitor@example.org"}
+                )
+            ).status_code == 403
+        for _ in range(10):
+            response = await client.post(
+                "auth/login", json={"email": "client@example.org", "password": "short-pa"}
+            )
+            assert response.status_code == 422 and "short-pa" not in response.text
+        response = await client.post("auth/login", json={})
+        assert response.status_code == 429 and response.headers["retry-after"] == "60"
+
+
+@pytest.mark.asyncio
+async def test_restore_authorization_retry_and_integrity(sandbox, monkeypatch):
+    from uuid import UUID
+
+    from app.models import Attachment
+    from pydantic import SecretStr
+
+    async with browser() as owner, browser() as stranger:
+        oid = (await submit(owner, str(uuid4()))).json()["id"]
+        await register(owner, "test@example.org", sandbox)
+        await register(stranger, "guest@example.org", sandbox)
+        fid = (await owner.get(f"orders/{oid}")).json()["files"][0]["id"]
+        path = settings.file_root / fid
+        original = path.read_bytes()
+        path.unlink()
+        async with sessions.begin() as db:
+            file = await db.get(Attachment, UUID(fid))
+            file.disk_path = "app:/Клиенты/пример/модель.step"
+        monkeypatch.setattr(settings, "storage_provider", "yandex")
+        monkeypatch.setattr(settings, "yandex_disk_token", SecretStr("test-only"))
+        downloads = []
+
+        def remote(request):
+            if request.url.host == "cloud-api.yandex.net":
+                assert request.url.path.endswith("/download")
+                assert request.headers["authorization"] == "OAuth test-only"
+                downloads.append(request.url)
+                return httpx.Response(
+                    200, json={"href": f"https://downloader.dst.yandex.ru/disk/{len(downloads)}"}
+                )
+            if request.url.host == "downloader.dst.yandex.ru":
+                if len(downloads) == 1:
+                    return httpx.Response(403)
+                return httpx.Response(
+                    302, headers={"Location": "https://test.storage.yandex.net/file"}
+                )
+            assert request.url.host == "test.storage.yandex.net"
+            assert "authorization" not in request.headers
+            return httpx.Response(
+                200, content=original if len(downloads) == 3 else b"x" * len(original)
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(remote)) as fake:
+            disk = Disk(fake)
+            with pytest.raises(httpx.HTTPStatusError):
+                await disk.restore(file)
+            with pytest.raises(ValueError):
+                await disk.restore(file)
+            assert not path.exists()
+
+            async def open_disk(cls, client):
+                return disk
+
+            monkeypatch.setattr(Disk, "open", classmethod(open_disk))
+            assert (await stranger.get("files/" + fid)).status_code == 404
+            assert not await worker.run_one(["restore"])
+            tasks = [asyncio.create_task(owner.get("files/" + fid)) for _ in range(2)]
+            for _ in range(50):
+                if await worker.run_one(["restore"]):
+                    break
+                await asyncio.sleep(0.03)
+            responses = await asyncio.gather(*tasks)
+            assert all(r.status_code == 200 and r.content == original for r in responses)
+            assert len(downloads) == 3 and path.read_bytes() == original
+            assert not await worker.run_one(["restore"])
+
+
+@pytest.mark.asyncio
+async def test_oauth_rotation(monkeypatch, tmp_path):
+    from urllib.parse import parse_qs
+
+    from app.disk_auth import credentials
+
+    location = tmp_path / "oauth.json"
+    monkeypatch.setattr(settings, "yandex_credentials", location)
+    monkeypatch.setattr(settings, "yandex_client_id", "test-app")
+    calls = []
+
+    def exchange(req):
+        assert req.url.host == "oauth.yandex.ru" and req.headers["authorization"].startswith(
+            "Basic "
+        )
+        form = parse_qs(req.content.decode())
+        calls.append(form["grant_type"][0])
+        if len(calls) == 2:
+            assert form["refresh_token"] == ["r1"]
+        return httpx.Response(
+            200,
+            json={
+                "access_token": f"a{len(calls)}",
+                "refresh_token": f"r{len(calls)}",
+                "expires_in": 86400,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(exchange)) as client:
+        assert (
+            await credentials(client, code="1234567", verifier="synthetic", secret="test-only")
+            == "a1"
+        )
+        assert location.stat().st_mode & 0o077 == 0
+        data = json.loads(location.read_text())
+        data["renew"] = 0
+        location.write_text(json.dumps(data))
+        assert await asyncio.gather(credentials(client), credentials(client)) == ["a2", "a2"]
+        assert json.loads(location.read_text())["refresh_token"] == "r2"
+        assert calls == ["authorization_code", "refresh_token"]
+
+
+@pytest.mark.asyncio
+async def test_upload_validation_and_cleanup(sandbox):
+    async with browser() as owner:
+        oid = (await submit(owner, str(uuid4()))).json()["id"]
+        await register(owner, "test@example.org", sandbox)
+        baseline = set(settings.file_root.iterdir())
+        for batch in [
+            [("модель.step", b"sample"), ("фото.jpg", b"incorrect format")],
+            [("схема.pdf", b"plain text")],
+            [("чертёж.webp", b"RIFF123456789")],
+            [("тест.bin", b"data")],
+            [("модель.step", b"test")] * 21,
+        ]:
+            res = await owner.post(
+                f"orders/{oid}/messages",
+                files=[("files", f) for f in batch],
+                headers={"Idempotency-Key": str(uuid4())},
+            )
+            assert res.status_code in {400, 413, 422}
+            assert set(settings.file_root.iterdir()) == baseline
+        assert (await owner.get(f"orders/{oid}/chat")).json()["messages"] == []

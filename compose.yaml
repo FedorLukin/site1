@@ -4,6 +4,7 @@ x-app: &app
   build: ./backend
   environment: &env
     STAFF_PATH: *staff-path
+    TRUST_GATEWAY: "true"
     DATABASE_URL: postgresql+asyncpg://slywork:local_dev@db/slywork
     PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
     STORAGE_PROVIDER: ${STORAGE_PROVIDER:-local}
@@ -53,6 +54,10 @@ services:
     environment:
       <<: *env
       YANDEX_DISK_TOKEN: ${YANDEX_DISK_TOKEN:-}
+      YANDEX_CLIENT_ID: ${YANDEX_CLIENT_ID:-}
+    volumes:
+      - files:/data/files
+      - oauth:/data/oauth
 
   tests:
     build:
@@ -92,5 +97,6 @@ services:
     restart: unless-stopped
 
 volumes:
+  oauth:
   pgdata:
   files:

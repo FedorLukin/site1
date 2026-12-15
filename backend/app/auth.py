@@ -1,5 +1,6 @@
 import hashlib
 import secrets
+from asyncio import Semaphore
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
@@ -23,6 +24,12 @@ STAFF_PREFIX = f"/{settings.staff_path}/api/v1"
 DB = Annotated[AsyncSession, Depends(database)]
 hasher = PasswordHasher()
 dummy_hash = hasher.hash(secrets.token_hex())
+password_slots = Semaphore(2)
+
+
+async def password_work(fn, *args):
+    async with password_slots:
+        return await run_in_threadpool(fn, *args)
 
 
 def now():
@@ -171,7 +178,7 @@ async def register(body: Registration, db: DB, response: Response):
     user = Account(
         email=email,
         customer_id=customer.id,
-        password_hash=await run_in_threadpool(hasher.hash, body.password),
+        password_hash=await password_work(hasher.hash, body.password),
     )
     db.add(user)
     await db.delete(check)
@@ -186,7 +193,7 @@ async def authenticate(db: DB, body: Credentials, *, staff: bool) -> Account:
     )
     error = HTTPException(401, "Проверьте данные для входа")
     try:
-        await run_in_threadpool(
+        await password_work(
             hasher.verify, user.password_hash if user else dummy_hash, body.password
         )
     except VerifyMismatchError:
